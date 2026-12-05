@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Registro de Notas</title>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0"></script>
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
 <style>
@@ -482,10 +482,21 @@ function openConfig(){
 }
 
 /* ---------- Carga de datos desde Supabase ---------- */
+/* Supabase devuelve como máximo 1000 filas por consulta: se piden por páginas hasta traerlas todas. */
+const PAGE=1000;
+async function fetchAll(build){
+  const out=[];
+  for(let from=0;;from+=PAGE){
+    const {data,error}=await build().range(from,from+PAGE-1);
+    if(error)return {data:null,error};
+    out.push(...data);
+    if(data.length<PAGE)return {data:out,error:null};
+  }
+}
 async function loadAllData(){
-  const {data:studs,error:e1} = await sb.from('students').select('*');
-  const {data:grds,error:e2} = await sb.from('grades').select('*').eq('area',AREA.id);
-  if(e1||e2){ alert('Error cargando datos: '+((e1||e2).message)); return; }
+  const {data:studs,error:e1} = await fetchAll(()=>sb.from('students').select('*').order('id'));
+  const {data:grds,error:e2} = await fetchAll(()=>sb.from('grades').select('*').eq('area',AREA.id).order('sid').order('curso').order('bim'));
+  if(e1||e2){ alert('Error cargando datos: '+((e1||e2).message)); return false; }
   DATA.students = studs.filter(s=>!s.oculto).map(s=>({id:s.id,nombre:s.nombre,grado:s.grado}));
   DATA.hidden = studs.filter(s=>s.oculto).map(s=>({id:s.id,nombre:s.nombre,grado:s.grado}));
   DATA.records = {};
@@ -494,12 +505,39 @@ async function loadAllData(){
     DATA.records[r.sid][r.curso]=DATA.records[r.sid][r.curso]||{};
     DATA.records[r.sid][r.curso][r.bim]={...(r.scores||{})};
   });
+  return true;
 }
-async function upsertGradeRow(sid,curso,bim){
-  const r=getRec(sid,curso,bim)||{},scores={};
-  AREA.cols.forEach(c=>{scores[c.id]=r[c.id]??null;});
-  const {error}=await sb.from('grades').upsert({sid,area:AREA.id,curso,bim,scores},{onConflict:'sid,area,curso,bim'});
-  if(error) alert('Error guardando: '+error.message);
+function setRec(sid,curso,bim,scores){
+  DATA.records[sid]=DATA.records[sid]||{};
+  DATA.records[sid][curso]=DATA.records[sid][curso]||{};
+  DATA.records[sid][curso][bim]={...scores};
+}
+/* Guarda solo las celdas que cambiaron. Antes de guardar lee la versión actual de la nube y
+   mezcla los cambios encima, para no borrar lo que otro profesor guardó mientras tanto.
+   changes = [{sid,curso,bim,field,val}]. Devuelve null si todo salió bien, o el mensaje de error. */
+async function saveChanges(changes){
+  if(!changes.length)return null;
+  const byRow=new Map();
+  changes.forEach(c=>{const k=c.sid+'|'+c.curso+'|'+c.bim;if(!byRow.has(k))byRow.set(k,{sid:c.sid,curso:c.curso,bim:c.bim,set:{}});byRow.get(k).set[c.field]=toScore(c.val);});
+  const rows=[...byRow.values()],uniq=a=>[...new Set(a)];
+  const {data:cur,error:e1}=await sb.from('grades').select('sid,curso,bim,scores').eq('area',AREA.id)
+    .in('sid',uniq(rows.map(r=>r.sid))).in('curso',uniq(rows.map(r=>r.curso))).in('bim',uniq(rows.map(r=>r.bim)));
+  if(e1)return e1.message;
+  const fresh=new Map((cur||[]).map(r=>[r.sid+'|'+r.curso+'|'+r.bim,r.scores||{}]));
+  const payload=rows.map(r=>{
+    const scores={};AREA.cols.forEach(c=>{scores[c.id]=null;});
+    Object.assign(scores,fresh.get(r.sid+'|'+r.curso+'|'+r.bim)||{},r.set);
+    return {sid:r.sid,area:AREA.id,curso:r.curso,bim:r.bim,scores};
+  });
+  const {error}=await sb.from('grades').upsert(payload,{onConflict:'sid,area,curso,bim'});
+  if(error)return error.message;
+  payload.forEach(p=>setRec(p.sid,p.curso,p.bim,p.scores));
+  return null;
+}
+function changedInputs(m,extra){return [...m.querySelectorAll('.nota-in[data-o]')].filter(i=>normN(i.value)!==normN(i.dataset.o)).map(i=>({sid:i.dataset.sid,field:i.dataset.field,val:i.value,...extra(i)}));}
+function saveFailed(btn,msg){
+  if(btn){btn.disabled=false;btn.textContent=btn.dataset.base||'Guardar notas';}
+  alert('No se pudieron guardar las notas. Revisa tu conexión a internet e inténtalo de nuevo. Tus cambios siguen en pantalla (en amarillo).\n\nDetalle: '+msg);
 }
 async function insertStudent(nombre,grado){
   const id=uid();
@@ -516,11 +554,11 @@ async function hideStudentRemote(id,oculto){
   if(i>=0)to.push(from.splice(i,1)[0]);
   return true;
 }
-function setField(sid,curso,bim,field,val){
-  DATA.records[sid]=DATA.records[sid]||{};
-  DATA.records[sid][curso]=DATA.records[sid][curso]||{};
-  DATA.records[sid][curso][bim]=DATA.records[sid][curso][bim]||{};
-  DATA.records[sid][curso][bim][field]= val===''? null : Math.max(0,Math.min(20,Number(val)));
+/* Convierte lo escrito en una nota válida (0 a 20) o null si está vacío o no es un número. */
+function toScore(val){
+  if(val===null||val===undefined||String(val).trim()==='')return null;
+  const n=Number(String(val).replace(',','.'));
+  return Number.isFinite(n)?Math.max(0,Math.min(20,n)):null;
 }
 
 /* ---------- Login ---------- */
@@ -619,7 +657,7 @@ function viewEstudiantes(){
       <div><label>Importar Excel (hoja "Notas")</label><input type="file" id="importXlsx" accept=".xlsx,.xls"></div>
       <button class="btn" id="updateDbBtn" disabled>Actualizar base de datos</button>
     </div>
-    <div id="importMsg" class="sub" style="margin:8px 0 0">${window._importMsg||''}</div>
+    <div id="importMsg" class="sub" style="margin:8px 0 0">${esc(window._importMsg||'')}</div>
   </div>`;
   if(!ISADMIN)return `<h2>Respaldo</h2><div class="sub">Copia de seguridad de tus notas de ${esc(AREA.name)}.</div>`+bk;
   const ord=(a,b)=>a.grado-b.grado||a.nombre.localeCompare(b.nombre);
@@ -689,7 +727,9 @@ document.addEventListener('change',e=>{
 },true);
 document.addEventListener('click',e=>{
   const b=e.target.closest&&e.target.closest('nav button,[data-rmode]');
-  if(b&&b.id!=='signOutBtn'&&b.id!=='menuBtn'&&document.getElementById('saveGrades')&&modCount()>0&&!confirm('Tienes notas modificadas sin guardar. Si continúas, se perderán. ¿Continuar?')){
+  /* En "Por alumno" los botones de modo guardan solos (rnav); las pestañas del menú no, así que también avisan. */
+  const guard=document.getElementById('saveGrades')||(document.getElementById('saveAlumno')&&b&&!b.hasAttribute('data-rmode'));
+  if(b&&b.id!=='signOutBtn'&&b.id!=='menuBtn'&&guard&&modCount()>0&&!confirm('Tienes notas modificadas sin guardar. Si continúas, se perderán. ¿Continuar?')){
     e.stopImmediatePropagation();e.preventDefault();
   }
 },true);
@@ -775,12 +815,23 @@ function descargarPendientes(gl,bim){
   doc.save(gl.length===1?`Pendientes_${NG[gl[0]]||gl[0]}_Secundaria.pdf`:'Pendientes_Todos_los_grados.pdf');
 }
 async function guardarAlumno(){
-  const m=document.getElementById('main'),sid=window._ras,bim=window._rb||3;
-  m.querySelectorAll('.nota-in[data-curso]').forEach(i=>setField(sid,i.dataset.curso,bim,i.dataset.field,i.value));
-  for(const c of CURSOS)await upsertGradeRow(sid,c,bim);
+  const m=document.getElementById('main'),bim=window._rb||3;
+  const err=await saveChanges(changedInputs(m,i=>({curso:i.dataset.curso,bim})));
+  if(err)return err;
   window._dirtyA=false;
+  return null;
 }
-async function rnav(fn){if(window._dirtyA)await guardarAlumno();fn();render();}
+async function rnav(fn){
+  if(window._dirtyA&&modCount()>0){
+    const err=await guardarAlumno();
+    if(err){
+      /* No se cambia de alumno: se vuelven los selectores a su valor y se mantienen las notas escritas. */
+      document.querySelectorAll('#main select').forEach(s=>{const o=[...s.options].find(x=>x.defaultSelected);if(o)s.value=o.value;});
+      saveFailed(null,err);return;
+    }
+  }
+  fn();render();
+}
 function wireReg(){
   const m=document.getElementById('main');if(!m)return;
   wireLock(m);
@@ -798,7 +849,13 @@ function wireReg(){
     const f=[...m.querySelectorAll(`.nota-in[data-ci="${i.dataset.ci}"]`)],p=Math.round(f.filter(x=>x.value!=='').length/f.length*100),c=document.getElementById('pctc-'+i.dataset.ci);
     if(c){c.textContent=p+'%';c.style.color=pctColor(p);}}));
   const sa=document.getElementById('saveAlumno');
-  if(sa)sa.onclick=async()=>{sa.textContent='Guardando...';sa.disabled=true;await guardarAlumno();sa.textContent='Guardado ✓';setTimeout(()=>render(),500);};
+  if(sa)sa.onclick=async()=>{
+    if(!sa.dataset.base)sa.dataset.base=sa.textContent;
+    sa.textContent='Guardando...';sa.disabled=true;
+    const err=await guardarAlumno();
+    if(err){saveFailed(sa,err);updCount();return;}
+    sa.textContent='Guardado ✓';setTimeout(()=>render(),500);
+  };
   const pd=document.getElementById('pdfPend');if(pd)pd.onclick=()=>descargarPendientes([window._rg||grados()[0]],window._rb||3);
   const pa=document.getElementById('pdfPendAll');if(pa)pa.onclick=()=>descargarPendientes(grados(),window._rb||3);
 }
@@ -832,7 +889,6 @@ function viewRegCurso(){
 
 /* ---------- ANÁLISIS PROFESIONAL ---------- */
 const PAL=['#5B5BF0','#2f8fe0','#f2a65a','#e4606d','#14a38b'];
-const COMPS=[['cu','Cuaderno'],['li','Libro'],['co','Conducta'],['exM','Ex. Mensual'],['exB','Ex. Bimestral']];
 const BK=[['0–5',0,6],['6–9',6,10],['10–12',10,13],['13–14',13,15],['15–16',15,17],['17–18',17,19],['19–20',19,21]];
 const AF=()=>window._af=window._af||{g:'all',b:3};
 const r2=x=>Math.round(x*100)/100, mean=a=>a.length?r2(a.reduce((x,y)=>x+y,0)/a.length):null;
@@ -873,12 +929,12 @@ function aResumen(){
   const so=[...cs].sort((x,y)=>x.avg-y.avg),lo=so[0],hi=so[so.length-1];
   const lowAp=[...cs].sort((x,y)=>x.ap-y.ap)[0],disp=[...cs].sort((x,y)=>y.sd-x.sd)[0],wk=weak(l,lo.c,b);
   let cell=null;grados().forEach(g=>{if(AF().g!=='all'&&AF().g!=g)return;CURSOS.forEach(c=>{const st=stat(vals(studentsOf(g),c,b));if(st.n&&(!cell||st.avg<cell.avg))cell={g,c,avg:st.avg};});});
-  const ins=[`El curso con <b>menor promedio</b> es <b>${lo.c}</b> (${lo.avg}) y el de <b>mayor promedio</b> es <b>${hi.c}</b> (${hi.avg}).`,
-   lowAp.ap<100?`<b>${lowAp.c}</b> tiene la aprobación más baja: solo <b>${lowAp.ap}%</b> de los alumnos aprueba.`:'Todos los cursos tienen 100% de aprobación.',
-   wk?`En ${lo.c}, el componente más débil es <b>${wk.l}</b> (prom. ${wk.v}): buen punto de partida para reforzar.`:'',
-   cell?`El punto más crítico es <b>${cell.g}° en ${cell.c}</b>, con promedio ${cell.avg}.`:'',
+  const ins=[`El curso con <b>menor promedio</b> es <b>${esc(lo.c)}</b> (${lo.avg}) y el de <b>mayor promedio</b> es <b>${esc(hi.c)}</b> (${hi.avg}).`,
+   lowAp.ap<100?`<b>${esc(lowAp.c)}</b> tiene la aprobación más baja: solo <b>${lowAp.ap}%</b> de los alumnos aprueba.`:'Todos los cursos tienen 100% de aprobación.',
+   wk?`En ${esc(lo.c)}, el componente más débil es <b>${esc(wk.l)}</b> (prom. ${wk.v}): buen punto de partida para reforzar.`:'',
+   cell?`El punto más crítico es <b>${cell.g}° en ${esc(cell.c)}</b>, con promedio ${cell.avg}.`:'',
    `<b>${ries}</b> de ${gens.length} alumnos (${100-apG}%) tienen promedio general menor a ${APROB}.`,
-   disp&&disp.sd>=2.5?`<b>${disp.c}</b> tiene el rendimiento más desigual (desv. ${disp.sd}): conviven alumnos muy altos y muy bajos.`:''].filter(Boolean);
+   disp&&disp.sd>=2.5?`<b>${esc(disp.c)}</b> tiene el rendimiento más desigual (desv. ${disp.sd}): conviven alumnos muy altos y muy bajos.`:''].filter(Boolean);
   return f+kpi([[mean(gens),'Promedio general',col(mean(gens))],[l.length,'Alumnos'],[apG+'%','Aprobación general',col(apG>=80?16:apG>=60?14:12)],[ries,'Alumnos en riesgo',ries?CLRB:''],[avance+'%','Avance del registro']])+
   `<div class="card" style="border-left:4px solid var(--ind)"><b style="font-family:inherit">Hallazgos clave</b><ul style="margin:8px 0 0;padding-left:20px;line-height:1.7;font-family:'Segoe UI',Arial;font-size:.88rem">${ins.map(i=>`<li>${i}</li>`).join('')}</ul></div>
   <div class="card"><b style="font-family:inherit">Promedio por curso</b> <span class="sub">(clic en un curso para ver su detalle)</span><div style="margin-top:10px">${bars(CURSOS.map(c=>{const st=stat(vals(l,c,b));return{l:c,v:st.avg,s:st.n?st.ap+'% aprob.':'',t:`${c}: ${st.n} alumnos, ${st.fail} desaprobados`,a:`data-gc="${esc(c)}"`};}))}</div></div>
@@ -891,7 +947,7 @@ function aCursos(){
   const f=filtBar({x:`<div><label>Curso</label><select id="acSel">${CURSOS.map(x=>`<option ${x===c?'selected':''}>${esc(x)}</option>`).join('')}</select></div>`});
   const pri=st=>!st.n?['Sin datos','']:(st.avg<APROB||st.ap<60)?['Alta','bad']:(st.ap<80||st.avg<15)?['Media','mid']:['Baja','ok'];
   const rows=CURSOS.map(x=>({x,st:stat(vals(l,x,b)),w:weak(l,x,b)}));
-  const tbl=`<div style="overflow-x:auto"><table><thead><tr><th>Curso</th><th>Prom.</th><th>% aprob.</th><th>Desaprob.</th><th>Mín–Máx</th><th>Desv.</th><th>Componente débil</th><th>Prioridad de mejora</th></tr></thead><tbody>${rows.map(({x,st,w})=>{const p=pri(st);return `<tr data-gc="${esc(x)}" style="cursor:pointer;${x===c?'background:#eef1ff':''}"><td><b>${esc(x)}</b></td><td>${st.avg??'—'}</td><td>${st.ap??'—'}${st.n?'%':''}</td><td>${st.n?st.fail:'—'}</td><td>${st.min??'—'}–${st.max??'—'}</td><td>${st.sd??'—'}</td><td>${w?w.l+' ('+w.v+')':'—'}</td><td><span class="pill ${p[1]}">${p[0]}</span></td></tr>`}).join('')}</tbody></table></div>`;
+  const tbl=`<div style="overflow-x:auto"><table><thead><tr><th>Curso</th><th>Prom.</th><th>% aprob.</th><th>Desaprob.</th><th>Mín–Máx</th><th>Desv.</th><th>Componente débil</th><th>Prioridad de mejora</th></tr></thead><tbody>${rows.map(({x,st,w})=>{const p=pri(st);return `<tr data-gc="${esc(x)}" style="cursor:pointer;${x===c?'background:#eef1ff':''}"><td><b>${esc(x)}</b></td><td>${st.avg??'—'}</td><td>${st.ap??'—'}${st.n?'%':''}</td><td>${st.n?st.fail:'—'}</td><td>${st.min??'—'}–${st.max??'—'}</td><td>${st.sd??'—'}</td><td>${w?esc(w.l)+' ('+w.v+')':'—'}</td><td><span class="pill ${p[1]}">${p[0]}</span></td></tr>`}).join('')}</tbody></table></div>`;
   const a=vals(l,c,b),st=stat(a);
   if(!st.n)return f+`<div class="card"><b style="font-family:inherit">Comparativo de cursos</b>${tbl}</div>`+empty();
   const rk=l.map(s=>({s,v:pcs(s.id,c,b)})).filter(x=>x.v!==null).sort((p,q)=>q.v-p.v);
@@ -1076,21 +1132,14 @@ function wire(){
   }));
   const sg=document.getElementById('saveGrades');
   if(sg)sg.onclick=async()=>{
-    const g=window._rg||grados()[0], curso=(CURSOS.includes(window._rc)?window._rc:CURSOS[0]), bim=window._rb||3;
+    const curso=(CURSOS.includes(window._rc)?window._rc:CURSOS[0]), bim=window._rb||3;
+    if(!sg.dataset.base)sg.dataset.base=sg.textContent;
     sg.textContent='Guardando...'; sg.disabled=true;
-    const list=studentsOf(g);
-    m.querySelectorAll('.nota-in').forEach(inp=>setField(inp.dataset.sid,curso,bim,inp.dataset.field,inp.value));
-    for(const s of list){ await upsertGradeRow(s.id,curso,bim); }
+    const err=await saveChanges(changedInputs(m,()=>({curso,bim})));
+    if(err){saveFailed(sg,err);updCount();return;}
     sg.textContent='Guardado ✓'; setTimeout(()=>render(),500);
   };
   m.querySelectorAll('[data-am]').forEach(b=>b.onclick=()=>{window._am=b.dataset.am;render();});
-  const aS=document.getElementById('aSid'), aB=document.getElementById('aBim');
-  if(aS)aS.onchange=()=>{window._aSid=aS.value; if(aB)window._aBim=Number(aB.value); render();};
-  if(aB)aB.onchange=()=>{window._aBim=Number(aB.value); if(aS)window._aSid=aS.value; render();};
-  const aC=document.getElementById('aCurso'), aG=document.getElementById('aGrado'), acB=document.getElementById('acBim');
-  [aC,aG,acB].forEach(el=>{if(!el)return;el.onchange=()=>{window._aCurso=aC.value;window._aGrado=aG.value;window._acBim=Number(acB.value);render();};});
-  const agG=document.getElementById('agGrado'), agB=document.getElementById('agBimS');
-  [agG,agB].forEach(el=>{if(!el)return;el.onchange=()=>{window._agGrado=Number(agG.value);window._agBim=Number(agB.value);render();};});
   m.querySelectorAll('[data-rm]').forEach(b=>b.onclick=()=>{window._rm=b.dataset.rm;render();});
   const repG=document.getElementById('repG'), repC=document.getElementById('repC'), repB=document.getElementById('repB');
   [repG,repC,repB].forEach(el=>{if(!el)return;el.onchange=()=>{window._repG=Number(repG.value);window._repC=repC.value;window._repB=Number(repB.value);render();};});
@@ -1137,16 +1186,9 @@ function exportExcel(){
 }
 
 function parseGradoNum(v){ const m=String(v).match(/\d+/); return m?Number(m[0]):null; }
-async function findOrCreateStudentRemote(nombre,grado){
-  const nn=String(nombre).trim().toLowerCase();
-  let s=DATA.students.find(x=>x.grado==grado && x.nombre.trim().toLowerCase()===nn);
-  if(!s){
-    if((DATA.hidden||[]).some(x=>x.grado==grado && x.nombre.trim().toLowerCase()===nn)){window._skipHidden=(window._skipHidden||0)+1;return null;}
-    if(!ISADMIN){window._skipNoStud=(window._skipNoStud||0)+1;return null;}
-    const id=await insertStudent(String(nombre).trim(),grado); s=DATA.students.find(x=>x.id===id);
-  }
-  return s;
-}
+const normNom=v=>String(v).trim().toLowerCase();
+function findStudentLocal(nombre,grado){const nn=normNom(nombre);return DATA.students.find(x=>x.grado==grado&&normNom(x.nombre)===nn)||null;}
+function isHiddenStudent(nombre,grado){const nn=normNom(nombre);return (DATA.hidden||[]).some(x=>x.grado==grado&&normNom(x.nombre)===nn);}
 function showLoading(msg){
   let o=document.getElementById('loadingOverlay');
   if(!o){o=document.createElement('div');o.id='loadingOverlay';o.className='overlay';
@@ -1160,54 +1202,93 @@ function setLoading(sub,pct){
 }
 function hideLoading(){const o=document.getElementById('loadingOverlay');if(o)o.remove();}
 
+/* Importar Excel en dos pasos:
+   1) Se lee el archivo y se muestra un resumen de lo que va a cambiar. No se toca la nube.
+   2) Solo si el usuario confirma, se suben los cambios.
+   Las celdas vacías del Excel NO borran notas: se ignoran. Los valores que no son una nota de 0 a 20 también se ignoran. */
 async function importExcel(file){
   if(!file)return;
-  window._skipHidden=0;window._skipNoStud=0;
-  showLoading('Actualizando base de datos...');
-  setLoading('Leyendo el archivo...',3);
+  const fin=msg=>{hideLoading();window._importMsg=msg;render();};
+  showLoading('Leyendo el archivo...');
+  let plan;
   try{
     const buf=await file.arrayBuffer();
     const wb=XLSX.read(buf,{type:'array'});
     const sheetName=wb.SheetNames.find(n=>n.toLowerCase()==='notas')||wb.SheetNames[0];
-    const ws=wb.Sheets[sheetName];
-    const rows=XLSX.utils.sheet_to_json(ws,{defval:null});
-    const clean=v=>(v===null||v===undefined||v==='')?null:Number(v);
-    const total=rows.length||1;
-    const batch=new Map();
-    let n=0,i=0;
+    const rows=XLSX.utils.sheet_to_json(wb.Sheets[sheetName],{defval:null});
+    plan={items:[],newStud:new Map(),skipHidden:0,skipNoStud:0,invalid:0};
     for(const r of rows){
-      i++;
-      const alumno=r['Alumno']; const grado=parseGradoNum(r['Grado']); const curso=r['Curso']; const bim=Number(r['Bimestre']);
-      if(!alumno||!grado||!curso||!bim||!CURSOS.includes(curso))continue;
-      const s=await findOrCreateStudentRemote(alumno,grado);
-      if(!s)continue;
-      DATA.records[s.id]=DATA.records[s.id]||{};
-      DATA.records[s.id][curso]=DATA.records[s.id][curso]||{};
-      const rec={...(DATA.records[s.id][curso][bim]||{})};
-      AREA.cols.forEach(c=>{const key=[c.name,c.x].find(k=>k&&(k in r));if(key!==undefined)rec[c.id]=clean(r[key]);});
-      DATA.records[s.id][curso][bim]=rec;
-      batch.set(s.id+'|'+curso+'|'+bim,{sid:s.id,area:AREA.id,curso,bim,scores:rec});
-      n++;
-      if(i%5===0){setLoading(`Procesando alumnos: fila ${i} de ${rows.length}`,3+Math.round(i/total*47));await new Promise(r=>setTimeout(r,0));}
+      const alumno=r['Alumno'],grado=parseGradoNum(r['Grado']),curso=r['Curso'],bim=Number(r['Bimestre']);
+      if(!alumno||!grado||!curso||!BIMS.includes(bim)||!CURSOS.includes(curso))continue;
+      const vals={};
+      AREA.cols.forEach(c=>{
+        const key=[c.name,c.x].find(k=>k&&(k in r));if(key===undefined)return;
+        const raw=r[key];if(raw===null||raw===undefined||String(raw).trim()==='')return;
+        const n=Number(String(raw).replace(',','.'));
+        if(!Number.isFinite(n)||n<0||n>20){plan.invalid++;return;}
+        vals[c.id]=n;
+      });
+      if(!Object.keys(vals).length)continue;
+      const s=findStudentLocal(alumno,grado);
+      if(!s){
+        if(isHiddenStudent(alumno,grado)){plan.skipHidden++;continue;}
+        if(!ISADMIN){plan.skipNoStud++;continue;}
+        plan.newStud.set(normNom(alumno)+'|'+grado,{nombre:String(alumno).trim(),grado});
+      }
+      plan.items.push({sid:s?s.id:null,nk:normNom(alumno)+'|'+grado,curso,bim,vals});
     }
-    const all=[...batch.values()];
-    const CH=200;
-    for(let k=0;k<all.length;k+=CH){
-      const chunk=all.slice(k,k+CH);
-      setLoading(`Guardando notas en la nube: ${Math.min(k+CH,all.length)} de ${all.length}`,50+Math.round(Math.min(k+CH,all.length)/all.length*50));
-      const {error}=await sb.from('grades').upsert(chunk,{onConflict:'sid,area,curso,bim'});
-      if(error)throw new Error(error.message);
-    }
-    setLoading('Listo',100);
-    hideLoading();
-    window._importFile=null;
-    window._importMsg=`Importación completa: ${n} registros de notas actualizados en la nube.`+(window._skipNoStud?` ${window._skipNoStud} filas omitidas porque el alumno no existe (pide al administrador que lo agregue).`:'')+(window._skipHidden?` ${window._skipHidden} filas omitidas porque el alumno está oculto.`:'');
-    render();
   }catch(e){
-    hideLoading();
-    window._importMsg='No se pudo actualizar la base de datos. Verifica que el archivo tenga una hoja "Notas" con las columnas Bimestre, Grado, Curso, Alumno y las notas.'+(e&&e.message?' ('+e.message+')':'');
-    render();
+    fin('No se pudo leer el archivo. Verifica que tenga una hoja "Notas" con las columnas Bimestre, Grado, Curso, Alumno y las notas.'+(e&&e.message?' ('+e.message+')':''));
+    return;
   }
+  /* Cuántas notas cambian de verdad respecto a lo que hay ahora */
+  let cambios=0,nuevas=0;const afect=new Set();
+  plan.items.forEach(it=>{
+    const r=it.sid?(getRec(it.sid,it.curso,it.bim)||{}):{};
+    Object.entries(it.vals).forEach(([k,v])=>{const o=r[k];if(o===null||o===undefined||o===''){nuevas++;afect.add(it.nk);}else if(Number(o)!==v){cambios++;afect.add(it.nk);}});
+  });
+  hideLoading();
+  const omit=[plan.skipNoStud?`${plan.skipNoStud} filas de alumnos que no existen (pide al administrador que los agregue)`:'',plan.skipHidden?`${plan.skipHidden} filas de alumnos ocultos`:'',plan.invalid?`${plan.invalid} celdas que no son una nota válida de 0 a 20`:''].filter(Boolean);
+  if(!cambios&&!nuevas&&!plan.newStud.size){fin('El archivo no trae notas distintas a las que ya están en la nube. No se cambió nada.'+(omit.length?' Se omitieron: '+omit.join('; ')+'.':''));return;}
+  const li=[`<li><b>${nuevas}</b> notas nuevas (celdas que estaban vacías)</li>`,`<li><b>${cambios}</b> notas que <b>reemplazan</b> a una nota ya guardada</li>`,`<li>${afect.size} alumnos afectados</li>`];
+  if(plan.newStud.size)li.push(`<li><b>${plan.newStud.size}</b> alumnos nuevos se van a crear</li>`);
+  if(omit.length)li.push(`<li>Se omiten: ${esc(omit.join('; '))}</li>`);
+  askConfirm('¿Subir estas notas a la nube?',`<ul style="margin:0;padding-left:18px">${li.join('')}</ul><div style="margin-top:8px">Las celdas vacías del Excel no borran ninguna nota.</div>`,'Sí, subir',async()=>{
+    showLoading('Actualizando base de datos...');
+    try{
+      setLoading('Leyendo las notas más recientes de la nube...',5);
+      if(!(await loadAllData()))throw new Error('no se pudieron leer los datos actuales');
+      const ids=new Map();
+      for(const [k,ns] of plan.newStud){
+        const ex=findStudentLocal(ns.nombre,ns.grado);
+        const id=ex?ex.id:await insertStudent(ns.nombre,ns.grado);
+        if(!id)throw new Error('no se pudo crear el alumno '+ns.nombre);
+        ids.set(k,id);
+      }
+      const batch=new Map();
+      plan.items.forEach(it=>{
+        const sid=it.sid||ids.get(it.nk);if(!sid)return;
+        const key=sid+'|'+it.curso+'|'+it.bim;
+        const prev=batch.get(key);
+        const base=prev?prev.scores:{...(getRec(sid,it.curso,it.bim)||{})};
+        AREA.cols.forEach(c=>{if(!(c.id in base))base[c.id]=null;});
+        Object.assign(base,it.vals);
+        batch.set(key,{sid,area:AREA.id,curso:it.curso,bim:it.bim,scores:base});
+      });
+      const all=[...batch.values()],CH=200;
+      for(let k=0;k<all.length;k+=CH){
+        const chunk=all.slice(k,k+CH);
+        setLoading(`Guardando notas en la nube: ${Math.min(k+CH,all.length)} de ${all.length}`,10+Math.round(Math.min(k+CH,all.length)/all.length*90));
+        const {error}=await sb.from('grades').upsert(chunk,{onConflict:'sid,area,curso,bim'});
+        if(error)throw new Error(error.message);
+        chunk.forEach(p=>setRec(p.sid,p.curso,p.bim,p.scores));
+      }
+      window._importFile=null;
+      fin(`Importación completa: ${nuevas} notas nuevas y ${cambios} notas reemplazadas.`+(omit.length?' Se omitieron: '+omit.join('; ')+'.':''));
+    }catch(e){
+      fin('No se pudo terminar la importación. Lo que ya se subió quedó guardado; puedes volver a importar el mismo archivo sin problema.'+(e&&e.message?' ('+e.message+')':''));
+    }
+  },false);
 }
 
 function descargarReporteCompleto(bim){
